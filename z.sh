@@ -222,7 +222,12 @@ bash <(curl -s -L https://raw.githubusercontent.com/zhuzhanzhao/daima/main/v23.s
 } 
 #106 【 x-ui 一键安装脚本 】
 function xui(){
-bash <(curl -s -L https://raw.githubusercontent.com/zhuzhanzhao/daima/main/x-ui.sh) 
+    local installer
+    installer=$(curl -fsSL --retry 2 https://raw.githubusercontent.com/zhuzhanzhao/daima/main/x-ui.sh) || {
+        echo "获取 x-ui 安装脚本失败，请检查 GitHub 连接。" >&2
+        return 1
+    }
+    bash -s <<<"$installer"
 }
 #107 【 ssr 一键安装脚本 】
 function ssr(){
@@ -275,7 +280,7 @@ function start_menu(){
     blue " 3.【 Wulabing Xray 一键脚本】" 
     blue " 4.【 Trojan/V2ray/SSR八合一脚本】"
     blue " 5.【 修改版 V2Ray 一键安装脚本】"
-    blue " 6.【 x-ui一键脚本】"
+    blue " 6.【 x-ui 1.0.2 面板 + 本机节点一键安装】"
     blue " 7.【 ssr 一键脚本 "
     blue " 8.【 naiveproxy 一键脚本 "
     yellow " ===================服务器中转工具============================ "
