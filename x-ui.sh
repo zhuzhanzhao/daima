@@ -9,14 +9,14 @@ if [[ -d /usr/local/x-ui/bin || ( -e /etc/x-ui/x-ui.db && ! -e /etc/x-ui/x-ui.co
     echo "检测到旧版 x-ui 数据，无法直接升级。请先备份 /etc/x-ui，另行迁移。" >&2
     exit 1
 fi
-if ! command -v python3 >/dev/null; then
+if ! command -v python3 >/dev/null || ! command -v qrencode >/dev/null; then
     if command -v apt-get >/dev/null; then
         apt-get update
-        apt-get install -y python3
+        apt-get install -y python3 qrencode
     elif command -v dnf >/dev/null; then
-        dnf install -y python3
+        dnf install -y python3 qrencode
     else
-        echo "请先安装 Python 3.6 或以上版本。" >&2
+        echo "请先安装 Python 3.6 或以上版本及 qrencode。" >&2
         exit 1
     fi
 fi
@@ -33,6 +33,7 @@ bash -n "$workdir/install-panel.sh"
 bash -n "$workdir/install-server.sh"
 
 python3 - "$workdir" "$version" <<'PYTHON'
+import base64
 import configparser
 import fcntl
 import getpass
@@ -42,9 +43,12 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
+import tempfile
 import time
+from urllib.parse import urlsplit
 
 scripts, version = Path(sys.argv[1]), sys.argv[2]
 panel_config = Path("/etc/x-ui/x-ui.conf")
@@ -53,19 +57,20 @@ node_name = "本机节点"
 session = ""
 
 
-def api(path, body=None):
+def api(path, body=None, method=None, raw=False):
     # 只连接本机面板，避免代理、重定向和命令行参数泄漏凭据。
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
     headers = {"Content-Type": "application/json"}
-    if session:
+    if session and not raw:
         headers["Authorization"] = "Bearer " + session
     try:
-        conn.request("POST" if body is not None else "GET", "/api" + path,
+        conn.request(method or ("POST" if body is not None else "GET"), "/api" + path,
                      json.dumps(body) if body is not None else None, headers)
         response = conn.getresponse()
         if response.status != 200:
-            raise RuntimeError("面板接口 {} 返回 HTTP {}".format(path, response.status))
-        return json.load(response)["data"]
+            label = "订阅检查" if raw else path
+            raise RuntimeError("面板接口 {} 返回 HTTP {}".format(label, response.status))
+        return response.read() if raw else json.load(response)["data"]
     finally:
         conn.close()
 
@@ -129,11 +134,13 @@ def setup_node():
         conf = configparser.ConfigParser(interpolation=None)
         conf.read_string("[node]\n" + node_config.read_text(encoding="utf-8"))
         local = conf["node"]
-        if local["panel_url"].rstrip("/") != panel_url:
-            raise RuntimeError("已有节点连接其他面板，已停止操作。")
+        # 面板生成的安装命令可能使用本机公网地址，而非 127.0.0.1。
+        bound = urlsplit(local["panel_url"])
         for item in nodes:
             node = api("/nodes/{}".format(item["id"]))
             if node["token"] == local["token"]:
+                if bound.hostname not in ("127.0.0.1", "localhost", "::1", node["address"]) or bound.port != port:
+                    raise RuntimeError("已有节点连接其他面板，已停止操作。")
                 subprocess.run(["systemctl", "start", "x-ui-server"], check=True)
                 return node
         raise RuntimeError("本机节点令牌与面板不匹配，请检查已有绑定。")
@@ -163,11 +170,88 @@ def wait_online(node):
     for _ in range(60):
         status = api("/nodes/{}".format(node["id"]))
         if status["online"] and any(c["core"] == "xray" and c["online"] for c in status["cores"]):
-            print("安装完成：面板、节点和 Xray 内核均已在线。")
-            print("节点地址：{}。请在面板中添加所需入站。".format(node["address"]))
+            print("面板、节点和 Xray 内核均已在线。")
             return
         time.sleep(2)
     raise RuntimeError("未确认节点和内核在线，请查看 journalctl -u x-ui-server -n 50。")
+
+
+def ensure_inbound(node):
+    path = "/nodes/{}/inbounds".format(node["id"])
+    rows = api(path)
+    ports = [row["port"] for row in rows if row["enabled"] and
+             (not row["listen"] or not ipaddress.ip_address(row["listen"]).is_loopback)]
+    if ports:
+        return ports
+    # 已有入站可能是用户特意停用的，保留其状态。
+    if rows:
+        raise RuntimeError("已有入站均已停用或仅监听本机，请在面板中检查。")
+    with socket.socket() as probe:
+        probe.bind(("", int(os.getenv("XUI_PORT", "0"))))
+        inbound_port = probe.getsockname()[1]
+    api(path, {"protocol": "vmess", "core": "xray", "port": inbound_port,
+               "enabled": True, "transport": {"type": "tcp"}, "security": {"type": "none"}})
+    print("已创建 VMess TCP 入站，端口 {}。".format(inbound_port))
+    return [inbound_port]
+
+
+def ensure_subscription(node):
+    # 每个节点使用独立的分组和套餐。保留原有分组，避免影响已订阅的用户。
+    name = "手机订阅-{}".format(node["id"])
+    username = "mobile-{}".format(node["id"])
+    marker = "daima:mobile:{}".format(node["id"])
+    group = next((g for g in api("/groups") if g["name"] == name), None)
+    if group is None:
+        group = api("/groups", {"name": name, "remark": marker})
+    if group["remark"] != marker or group["node_count"] > int(group["id"] in node["group_ids"]):
+        raise RuntimeError("同名分组已被占用，无法保证只分享本机节点。")
+    if group["id"] not in node["group_ids"]:
+        fields = {key: node[key] for key in ("name", "address", "remark", "xray_version")}
+        fields["group_ids"] = node["group_ids"] + [group["id"]]
+        api("/nodes/{}".format(node["id"]), fields, "PUT")
+
+    plan = next((p for p in api("/plans") if p["name"] == name), None)
+    if plan is None:
+        plan = api("/plans", {"name": name, "remark": marker, "group_ids": [group["id"]]})
+    if plan["remark"] != marker or plan["group_ids"] != [group["id"]]:
+        raise RuntimeError("同名套餐已被占用或包含其他分组，请检查套餐。")
+    users = api("/users?q=" + username + "&size=100")["items"]
+    user = next((u for u in users if u["username"] == username), None)
+    if user is None:
+        user = api("/users", {"username": username, "remark": marker, "role": "user",
+                              "enabled": True, "plan_id": plan["id"]})
+    if user["remark"] != marker or user["role"] != "user" or user["plan_id"] != plan["id"]:
+        raise RuntimeError("同名用户已被占用或套餐已变更，请检查用户列表。")
+    if user["status"] != "active":
+        raise RuntimeError("订阅用户不可用，请在用户列表检查账号状态。")
+    token = api("/users/{}/subscription".format(user["id"]))["token"]
+    if not re.fullmatch(r"[0-9a-f]{64}", token):
+        raise RuntimeError("订阅令牌格式异常。")
+    path = "/sub/" + token
+    # 先用与手机相同的匿名接口验证内容，再输出订阅凭据。
+    links = base64.b64decode(api(path, raw=True), validate=True).decode().splitlines()
+    if not links or not all("://" in link for link in links):
+        raise RuntimeError("订阅没有可用节点，请检查入站配置。")
+    address = node["address"]
+    if ":" in address and not address.startswith("["):
+        address = "[" + address + "]"
+    return "http://{}:{}/api{}".format(address, port, path)
+
+
+def show_qr(url, ports):
+    png = Path("/root/x-ui-subscription.png")
+    with tempfile.TemporaryDirectory(dir=str(png.parent)) as temp:
+        filename = Path(temp) / "subscription.png"
+        subprocess.run(["qrencode", "-t", "PNG", "-s", "9", "-m", "4", "-o", str(filename)],
+                       input=url.encode(), check=True)
+        filename.chmod(0o600)
+        filename.replace(png)
+    print("手机订阅地址（请勿公开）：\n" + url, flush=True)
+    print("二维码图片：{}。可通过 FinalShell 下载。".format(png), flush=True)
+    subprocess.run(["qrencode", "-t", "ANSIUTF8", "-m", "4", "-o", "-"],
+                   input=url.encode(), check=True)
+    print("请用手机客户端扫描上方二维码。订阅使用 HTTP，请仅在可信网络中导入。")
+    print("手机需能访问面板端口 {} 和节点入站端口 {}。".format(port, ", ".join(map(str, ports))))
 
 
 try:
@@ -176,7 +260,10 @@ try:
         address = public_address() if not node_config.exists() else None
         install_panel()
         panel_url = "http://127.0.0.1:{}".format(port)
-        wait_online(setup_node())
+        node = setup_node()
+        wait_online(node)
+        ports = ensure_inbound(node)
+        show_qr(ensure_subscription(node), ports)
 except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError,
         http.client.HTTPException, configparser.Error) as exc:
     sys.exit("第 6 项未完成：{}".format(exc))
